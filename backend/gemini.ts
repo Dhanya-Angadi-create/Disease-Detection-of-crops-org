@@ -202,16 +202,24 @@ Analyze the submitted image carefully and honestly:
 }
 
 function formatGeminiError(rawMessage: string): string {
+  let extracted = rawMessage;
   try {
     const parsed = JSON.parse(rawMessage);
     if (parsed?.error?.message) {
-      return String(parsed.error.message);
+      extracted = String(parsed.error.message);
     }
   } catch {
     // not JSON
   }
-  if (rawMessage.includes('API_KEY_INVALID') || rawMessage.includes('PERMISSION_DENIED')) {
+  if (extracted.includes('API_KEY_INVALID') || extracted.includes('PERMISSION_DENIED')) {
     return 'The configured GEMINI_API_KEY is invalid or lacks permission. Please verify it in Settings > Secrets.';
   }
-  return rawMessage || 'Unable to analyze leaf image right now. Please try again shortly.';
+  const lower = extracted.toLowerCase();
+  if (lower.includes('high demand') || lower.includes('unavailable') || extracted.includes('503')) {
+    return 'The AI vision model is temporarily busy due to high demand. Your uploaded image is still ready—please click Analyze Image again in a few seconds.';
+  }
+  if (lower.includes('resource_exhausted') || lower.includes('quota') || extracted.includes('429')) {
+    return 'The AI diagnosis rate limit was reached temporarily. Please wait a moment and retry analyzing the image.';
+  }
+  return extracted || 'Unable to analyze leaf image right now. Please try again shortly.';
 }

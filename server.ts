@@ -22,7 +22,7 @@ import { analyzeCropLeafImage } from './backend/gemini.ts';
 const app = express();
 const PORT = 3000;
 
-app.use(express.json({ limit: '12mb' }));
+app.use(express.json({ limit: '20mb' }));
 
 function isValidEmail(email: string): boolean {
   return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
@@ -37,7 +37,7 @@ function validatePasswordStrength(password: string): string | null {
 }
 
 function validateImageMagicBytes(buffer: Buffer, mimeType: string): boolean {
-  if (buffer.length < 4) return false;
+  if (buffer.length < 12) return false;
   if (mimeType === 'image/jpeg' || mimeType === 'image/jpg') {
     return buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff;
   }
@@ -47,6 +47,12 @@ function validateImageMagicBytes(buffer: Buffer, mimeType: string): boolean {
       buffer[1] === 0x50 &&
       buffer[2] === 0x4e &&
       buffer[3] === 0x47
+    );
+  }
+  if (mimeType === 'image/webp') {
+    return (
+      buffer.subarray(0, 4).toString('ascii') === 'RIFF' &&
+      buffer.subarray(8, 12).toString('ascii') === 'WEBP'
     );
   }
   return false;
@@ -392,24 +398,25 @@ app.post('/api/detect', optionalAuth, async (req: AuthenticatedRequest, res) => 
       base64Data = buffer.toString('base64');
       storedImageRef = `/src/assets/images/${path.basename(resolvedSample)}`;
     } else if (typeof imageDataUrl === 'string') {
-      const match = imageDataUrl.match(/^data:(image\/(?:jpeg|jpg|png));base64,([A-Za-z0-9+/=]+)$/);
+      const match = imageDataUrl.match(/^data:(image\/(?:jpeg|jpg|png|webp));base64,([A-Za-z0-9+/=\s]+)$/i);
       if (!match) {
-        res.status(400).json({ error: 'Unsupported image format. Please upload a JPG, JPEG, or PNG image.' });
+        res.status(400).json({ error: 'Unsupported image format. Please upload a JPG, JPEG, PNG, or WebP image.' });
         return;
       }
-      mimeType = match[1] === 'image/jpg' ? 'image/jpeg' : match[1];
-      base64Data = match[2];
+      const rawMime = match[1].toLowerCase();
+      mimeType = rawMime === 'image/jpg' ? 'image/jpeg' : rawMime;
+      base64Data = match[2].replace(/\s+/g, '');
       const buffer = Buffer.from(base64Data, 'base64');
 
-      if (buffer.length > 8 * 1024 * 1024) {
-        res.status(400).json({ error: 'Image size exceeds the 8 MB limit.' });
+      if (buffer.length > 10 * 1024 * 1024) {
+        res.status(400).json({ error: 'Image size exceeds the 10 MB limit after upload encoding.' });
         return;
       }
       if (!validateImageMagicBytes(buffer, mimeType)) {
-        res.status(400).json({ error: 'Uploaded file signature does not match JPG or PNG format.' });
+        res.status(400).json({ error: 'Uploaded file signature does not match JPG, PNG, or WebP format.' });
         return;
       }
-      storedImageRef = imageDataUrl;
+      storedImageRef = `data:${mimeType};base64,${base64Data}`;
     } else {
       res.status(400).json({ error: 'Please upload a crop leaf image before running analysis.' });
       return;
@@ -449,11 +456,18 @@ app.post('/api/detect', optionalAuth, async (req: AuthenticatedRequest, res) => 
     });
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : 'Unable to analyze crop image right now.';
-    const statusCode =
-      message.includes('GEMINI_API_KEY') || message.includes('API_KEY_INVALID') || message.includes('PERMISSION_DENIED')
-        ? 503
-        : 500;
-    res.status(statusCode).json({ error: message });
+    const lower = message.toLowerCase();
+    const isServiceUnavailable =
+      message.includes('GEMINI_API_KEY') ||
+      message.includes('API_KEY_INVALID') ||
+      message.includes('PERMISSION_DENIED') ||
+      lower.includes('high demand') ||
+      lower.includes('unavailable') ||
+      lower.includes('temporarily') ||
+      lower.includes('rate limit') ||
+      message.includes('503') ||
+      message.includes('429');
+    res.status(isServiceUnavailable ? 503 : 500).json({ error: message });
   }
 });
 

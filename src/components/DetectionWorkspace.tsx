@@ -12,7 +12,7 @@ import {
   Trash2,
   UploadCloud,
 } from 'lucide-react';
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { t } from '../i18n/translations';
 import type { DetectionResult, Language, PageRoute, User } from '../types';
 import { downloadDetectionPdfReport } from '../utils/pdfReport';
@@ -45,6 +45,77 @@ const SAMPLE_PHOTOS = [
   },
 ];
 
+const ALLOWED_MIME_TYPES = new Set([
+  'image/jpeg',
+  'image/jpg',
+  'image/pjpeg',
+  'image/png',
+  'image/webp',
+]);
+
+function isSupportedImageFile(file: File): boolean {
+  if (file.type && ALLOWED_MIME_TYPES.has(file.type.toLowerCase())) {
+    return true;
+  }
+  const lowerName = file.name.toLowerCase();
+  return /\.(jpe?g|png|webp)$/.test(lowerName);
+}
+
+async function prepareImageDataUrl(file: File): Promise<string> {
+  const rawDataUrl = await new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === 'string') resolve(reader.result);
+      else reject(new Error('Could not read the selected image file.'));
+    };
+    reader.onerror = () => reject(new Error('Failed to read the selected image file.'));
+    reader.readAsDataURL(file);
+  });
+
+  // Normalize/compress large camera photos or WebP/PNG into a crisp <=1600px JPEG
+  return await new Promise<string>((resolve) => {
+    const img = new Image();
+    img.onload = () => {
+      const maxDim = 1600;
+      const needsResize = img.naturalWidth > maxDim || img.naturalHeight > maxDim;
+      const needsFormatConvert =
+        file.type === 'image/webp' ||
+        file.type === 'image/pjpeg' ||
+        !file.type ||
+        file.size > 1.5 * 1024 * 1024;
+
+      if (!needsResize && !needsFormatConvert) {
+        resolve(rawDataUrl);
+        return;
+      }
+
+      let targetW = img.naturalWidth;
+      let targetH = img.naturalHeight;
+      if (needsResize) {
+        const scale = maxDim / Math.max(targetW, targetH);
+        targetW = Math.max(1, Math.round(targetW * scale));
+        targetH = Math.max(1, Math.round(targetH * scale));
+      }
+
+      const canvas = document.createElement('canvas');
+      canvas.width = targetW;
+      canvas.height = targetH;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) {
+        resolve(rawDataUrl);
+        return;
+      }
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, targetW, targetH);
+      ctx.drawImage(img, 0, 0, targetW, targetH);
+      const encoded = canvas.toDataURL('image/jpeg', 0.88);
+      resolve(encoded.startsWith('data:image/jpeg;base64,') ? encoded : rawDataUrl);
+    };
+    img.onerror = () => resolve(rawDataUrl);
+    img.src = rawDataUrl;
+  });
+}
+
 export function DetectionWorkspace({
   lang,
   token,
@@ -61,45 +132,52 @@ export function DetectionWorkspace({
   const [fileName, setFileName] = useState<string>('');
   const [cropHint, setCropHint] = useState<string>('auto');
   const [errorMsg, setErrorMsg] = useState<string>('');
+  const [preparingFile, setPreparingFile] = useState<boolean>(false);
   const [analyzing, setAnalyzing] = useState<boolean>(false);
   const [result, setResult] = useState<DetectionResult | null>(initialResult);
   const [saving, setSaving] = useState<boolean>(false);
   const [savedNotice, setSavedNotice] = useState<string>('');
 
-  const handleFile = (file: File) => {
+  useEffect(() => {
+    setResult(initialResult);
+  }, [initialResult]);
+
+  const handleFile = async (file: File) => {
     setErrorMsg('');
     setSavedNotice('');
-    const allowedTypes = ['image/jpeg', 'image/jpg', 'image/png'];
-    if (!allowedTypes.includes(file.type)) {
-      setErrorMsg('Unsupported file type. Please upload a JPG, JPEG, or PNG crop leaf image.');
+
+    if (!isSupportedImageFile(file)) {
+      setErrorMsg('Unsupported file type. Please upload a JPG, JPEG, PNG, or WebP crop leaf image.');
       return;
     }
-    if (file.size > 8 * 1024 * 1024) {
-      setErrorMsg('File exceeds 8 MB maximum size limit. Please choose a smaller image.');
+    if (file.size > 20 * 1024 * 1024) {
+      setErrorMsg('File exceeds 20 MB maximum size limit. Please choose a smaller image.');
       return;
     }
 
-    const reader = new FileReader();
-    reader.onload = () => {
-      if (typeof reader.result === 'string') {
-        setPreviewUrl(reader.result);
-        setSamplePath('');
-        setFileName(file.name);
-        setResult(null);
-        onClearInitialResult();
-      }
-    };
-    reader.onerror = () => {
-      setErrorMsg('Failed to read the selected image file.');
-    };
-    reader.readAsDataURL(file);
+    setPreparingFile(true);
+    try {
+      const preparedUrl = await prepareImageDataUrl(file);
+      setPreviewUrl(preparedUrl);
+      setSamplePath('');
+      setFileName(file.name);
+      setResult(null);
+      onClearInitialResult();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to load the selected image.');
+    } finally {
+      setPreparingFile(false);
+    }
   };
 
   const handleDrop = (e: React.DragEvent<HTMLDivElement>) => {
     e.preventDefault();
+    e.stopPropagation();
     setDragActive(false);
     const file = e.dataTransfer.files?.[0];
-    if (file) handleFile(file);
+    if (file) {
+      void handleFile(file);
+    }
   };
 
   const handleSelectSample = (sample: (typeof SAMPLE_PHOTOS)[number]) => {
@@ -120,6 +198,10 @@ export function DetectionWorkspace({
     setErrorMsg('');
     setSavedNotice('');
     if (fileInputRef.current) fileInputRef.current.value = '';
+  };
+
+  const openFilePicker = () => {
+    fileInputRef.current?.click();
   };
 
   const handleAnalyze = async () => {
@@ -223,13 +305,28 @@ export function DetectionWorkspace({
         <div className="grid lg:grid-cols-12 gap-8 items-start">
           <div className="lg:col-span-7 space-y-6">
             <div
-              onDragOver={(e) => {
+              onDragEnter={(e) => {
                 e.preventDefault();
+                e.stopPropagation();
                 setDragActive(true);
               }}
-              onDragLeave={() => setDragActive(false)}
+              onDragOver={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                setDragActive(true);
+              }}
+              onDragLeave={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                setDragActive(false);
+              }}
               onDrop={handleDrop}
+              onClick={() => {
+                if (!previewUrl && !preparingFile) openFilePicker();
+              }}
               className={`rounded-2xl border-2 border-dashed p-8 text-center transition-colors ${
+                !previewUrl ? 'cursor-pointer' : ''
+              } ${
                 dragActive
                   ? 'border-[#15803D] bg-[#EEF5EC]'
                   : 'border-[#CBD6C5] bg-white hover:border-[#8FB38A]'
@@ -238,26 +335,39 @@ export function DetectionWorkspace({
               <input
                 ref={fileInputRef}
                 type="file"
-                accept=".jpg,.jpeg,.png,image/jpeg,image/png"
-                className="hidden"
+                accept=".jpg,.jpeg,.png,.webp,image/jpeg,image/png,image/webp"
+                className="sr-only"
+                aria-label="Upload crop leaf image"
+                onClick={(e) => e.stopPropagation()}
                 onChange={(e) => {
                   const file = e.target.files?.[0];
-                  if (file) handleFile(file);
+                  e.currentTarget.value = '';
+                  if (file) void handleFile(file);
                 }}
               />
 
-              {!previewUrl ? (
+              {preparingFile ? (
+                <div className="py-12 space-y-3">
+                  <Loader2 className="w-8 h-8 mx-auto animate-spin text-[#15803D]" />
+                  <p className="text-sm font-medium text-[#314136]">Preparing image preview...</p>
+                </div>
+              ) : !previewUrl ? (
                 <div className="py-8 space-y-4">
                   <div className="w-14 h-14 mx-auto rounded-xl bg-[#F2F5F0] border border-[#DCE4D8] flex items-center justify-center text-[#15803D]">
                     <UploadCloud className="w-7 h-7" />
                   </div>
                   <div className="space-y-1">
                     <p className="text-base font-semibold text-[#17241B]">{t(lang, 'dropzoneText')}</p>
-                    <p className="text-xs text-[#526358]">Accepted formats: JPG, JPEG, PNG · Max 8 MB</p>
+                    <p className="text-xs text-[#526358]">
+                      Accepted formats: JPG, JPEG, PNG, WebP · Auto-optimized up to 20 MB
+                    </p>
                   </div>
                   <button
                     type="button"
-                    onClick={() => fileInputRef.current?.click()}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      openFilePicker();
+                    }}
                     className="inline-flex items-center gap-2 px-5 py-2.5 rounded-lg bg-[#15803D] text-white text-sm font-semibold hover:bg-[#166534] cursor-pointer"
                   >
                     <ImagePlus className="w-4 h-4" />
@@ -265,7 +375,7 @@ export function DetectionWorkspace({
                   </button>
                 </div>
               ) : (
-                <div className="space-y-4">
+                <div className="space-y-4" onClick={(e) => e.stopPropagation()}>
                   <div className="relative rounded-xl overflow-hidden border border-[#DCE4D8] bg-[#F2F5F0] max-h-[380px] flex items-center justify-center">
                     <img
                       src={previewUrl}
@@ -279,7 +389,7 @@ export function DetectionWorkspace({
                     <div className="flex items-center gap-2">
                       <button
                         type="button"
-                        onClick={() => fileInputRef.current?.click()}
+                        onClick={openFilePicker}
                         className="px-3.5 py-2 rounded-lg border border-[#CBD6C5] bg-white text-xs font-semibold text-[#17241B] hover:bg-[#F2F5F0] cursor-pointer"
                       >
                         {t(lang, 'replaceBtn')}
@@ -329,7 +439,7 @@ export function DetectionWorkspace({
 
               <button
                 type="button"
-                disabled={!previewUrl || analyzing}
+                disabled={!previewUrl || preparingFile || analyzing}
                 onClick={handleAnalyze}
                 className="inline-flex items-center gap-2 px-6 py-3 rounded-lg bg-[#15803D] text-white text-sm font-semibold hover:bg-[#166534] disabled:opacity-50 transition-colors cursor-pointer whitespace-nowrap shrink-0"
               >

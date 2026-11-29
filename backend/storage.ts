@@ -46,8 +46,21 @@ export async function initStorage(): Promise<'supabase' | 'sqlite'> {
   }
 
   try {
+    const customFetch: typeof fetch | undefined = cfg.key.startsWith('sb_secret_')
+      ? async (input, init) => {
+          const headers = new Headers(init?.headers);
+          const auth = headers.get('Authorization');
+          if (auth === `Bearer ${cfg.key}`) {
+            headers.delete('Authorization');
+          }
+          headers.set('apikey', cfg.key);
+          return fetch(input, { ...init, headers });
+        }
+      : undefined;
+
     supabaseClient = createClient(cfg.url, cfg.key, {
       auth: { persistSession: false, autoRefreshToken: false },
+      ...(customFetch ? { global: { fetch: customFetch } } : {}),
     });
 
     const { count, error } = await supabaseClient
@@ -63,12 +76,20 @@ export async function initStorage(): Promise<'supabase' | 'sqlite'> {
       return 'sqlite';
     }
 
+    if ((count ?? 0) === 0) {
+      const seeded = await seedSupabaseIfEmpty(supabaseClient);
+      if (!seeded) {
+        console.warn(
+          `Supabase detected (${cfg.url}) but write access was rejected by RLS/permissions. Verify SUPABASE_SECRET_KEY is your secret/service_role key (not publishable/anon). Using local SQLite meanwhile.`
+        );
+        supabaseReady = false;
+        supabaseChecked = true;
+        return 'sqlite';
+      }
+    }
+
     supabaseReady = true;
     supabaseChecked = true;
-
-    if ((count ?? 0) === 0) {
-      await seedSupabaseIfEmpty(supabaseClient);
-    }
     console.log(`AgroCare AI connected to Supabase backend (${cfg.url})`);
     return 'supabase';
   } catch (err) {
@@ -79,12 +100,20 @@ export async function initStorage(): Promise<'supabase' | 'sqlite'> {
   }
 }
 
-async function seedSupabaseIfEmpty(client: SupabaseClient): Promise<void> {
-  const { data: existingCrops } = await client.from('crops').select('id, name');
+async function seedSupabaseIfEmpty(client: SupabaseClient): Promise<boolean> {
+  const { data: existingCrops, error: fetchCropsErr } = await client.from('crops').select('id, name');
+  if (fetchCropsErr) {
+    console.warn('Supabase crops read check failed:', fetchCropsErr.message);
+    return false;
+  }
   let cropRows = existingCrops ?? [];
 
   if (cropRows.length === 0) {
-    const { data: inserted } = await client.from('crops').insert(SEED_CROPS).select('id, name');
+    const { data: inserted, error: insertCropsErr } = await client.from('crops').insert(SEED_CROPS).select('id, name');
+    if (insertCropsErr) {
+      console.warn('Supabase crops seed failed:', insertCropsErr.message);
+      return false;
+    }
     cropRows = inserted ?? [];
   }
 
@@ -101,7 +130,11 @@ async function seedSupabaseIfEmpty(client: SupabaseClient): Promise<void> {
     })).filter((d) => typeof d.crop_id === 'number');
 
     if (diseasePayload.length > 0) {
-      await client.from('diseases').insert(diseasePayload);
+      const { error: diseaseErr } = await client.from('diseases').insert(diseasePayload);
+      if (diseaseErr) {
+        console.warn('Supabase diseases seed failed:', diseaseErr.message);
+        return false;
+      }
     }
   }
 
@@ -110,7 +143,11 @@ async function seedSupabaseIfEmpty(client: SupabaseClient): Promise<void> {
     .select('id', { count: 'exact', head: true });
 
   if ((articleCount ?? 0) === 0) {
-    await client.from('articles').insert(SEED_ARTICLES);
+    const { error: articleErr } = await client.from('articles').insert(SEED_ARTICLES);
+    if (articleErr) {
+      console.warn('Supabase articles seed failed:', articleErr.message);
+      return false;
+    }
   }
 
   const { count: notifCount } = await client
@@ -126,6 +163,7 @@ async function seedSupabaseIfEmpty(client: SupabaseClient): Promise<void> {
       type: 'advisory',
     });
   }
+  return true;
 }
 
 function usingSupabase(): boolean {
@@ -543,10 +581,16 @@ export const storage = {
         .insert(input)
         .select('id, created_at')
         .single();
-      if (error || !data) {
-        throw new Error(error?.message || 'Failed to save detection to Supabase.');
+      if (!error && data) {
+        return data;
       }
-      return data;
+      const errMsg = error?.message || 'Failed to save detection to Supabase.';
+      if (errMsg.toLowerCase().includes('row-level security') || errMsg.toLowerCase().includes('permission')) {
+        console.warn('Supabase detections insert blocked by RLS; falling back to local SQLite:', errMsg);
+        supabaseReady = false;
+      } else {
+        throw new Error(errMsg);
+      }
     }
 
     const info = db

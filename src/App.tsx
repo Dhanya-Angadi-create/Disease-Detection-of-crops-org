@@ -55,6 +55,10 @@ export default function App() {
     if (cropFilter) setLibraryCropFilter(cropFilter);
     else if (nextPage === 'library' && !cropFilter) setLibraryCropFilter('All');
 
+    if (nextPage === 'detect') {
+      setActiveDetection(null);
+    }
+
     if (nextPage === 'dashboard' && !user) {
       setPage('auth');
       return;
